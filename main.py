@@ -3,6 +3,7 @@ import asyncio
 import logging
 import random
 import json
+import html
 from datetime import datetime, timedelta
 import secrets
 
@@ -16,6 +17,7 @@ from aiogram.types import ParseMode, InlineKeyboardMarkup, InlineKeyboardButton
 from pyrogram import Client
 from pyrogram.errors import FloodWait, PhoneCodeExpired, PhoneCodeInvalid, SessionPasswordNeeded, PasswordHashInvalid
 from pyrogram.enums import ChatType
+from pyrogram.handlers import MessageHandler
 
 # Database imports
 from sqlalchemy import create_engine, Column, Integer, BigInteger, String, DateTime, Boolean, Text, text
@@ -78,6 +80,7 @@ class Account(Base):
     user_id = Column(BigInteger, nullable=False)
     phone_number = Column(String, nullable=True)
     session_string = Column(Text, nullable=True)
+    private_messages_enabled = Column(Boolean, default=False, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 class LicenseKey(Base):
@@ -105,6 +108,25 @@ class BroadcastTask(Base):
 
 Base.metadata.create_all(engine)
 
+# create_all() does not add new columns to an existing table, so keep the
+# production database compatible without requiring a separate migration tool.
+def run_schema_migrations():
+    with engine.begin() as connection:
+        columns = connection.execute(text(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = 'accounts'"
+        )).scalars().all() if engine.dialect.name == 'postgresql' else [
+            row[1] for row in connection.execute(text("PRAGMA table_info(accounts)"))
+        ]
+
+        if 'private_messages_enabled' not in columns:
+            connection.execute(text(
+                "ALTER TABLE accounts ADD COLUMN "
+                "private_messages_enabled BOOLEAN NOT NULL DEFAULT FALSE"
+            ))
+
+run_schema_migrations()
+
 # States
 class UserStates(StatesGroup):
     waiting_phone = State()
@@ -130,6 +152,7 @@ dp.middleware.setup(LoggingMiddleware())
 
 active_clients = {}
 phone_code_hashes = {}
+private_message_clients = {}
 
 # Helper functions
 def generate_license_key(duration_days: int) -> str:
@@ -198,6 +221,128 @@ def get_back_keyboard():
     keyboard = InlineKeyboardMarkup()
     keyboard.add(InlineKeyboardButton("🔙 Назад", callback_data="back"))
     return keyboard
+
+def get_private_messages_keyboard(accounts):
+    keyboard = InlineKeyboardMarkup(row_width=1)
+    for account in accounts:
+        status = "🟢 ВКЛ" if account.private_messages_enabled else "⚫️ ВЫКЛ"
+        keyboard.add(InlineKeyboardButton(
+            f"{status} · {account.phone_number or 'Без номера'}",
+            callback_data=f"pm_toggle_{account.id}"
+        ))
+    keyboard.add(InlineKeyboardButton("🔙 К аккаунтам", callback_data="menu_accounts"))
+    return keyboard
+
+def describe_private_message(message):
+    if message.text:
+        return message.text
+    if message.caption:
+        return message.caption
+
+    media_labels = (
+        ('photo', '📷 Фото'),
+        ('video', '🎬 Видео'),
+        ('voice', '🎤 Голосовое сообщение'),
+        ('audio', '🎵 Аудио'),
+        ('document', '📄 Документ'),
+        ('sticker', '🖼 Стикер'),
+        ('animation', '🎞 GIF'),
+        ('video_note', '⭕️ Видеосообщение'),
+        ('contact', '👤 Контакт'),
+        ('location', '📍 Геолокация'),
+        ('poll', '📊 Опрос'),
+    )
+    for attribute, label in media_labels:
+        if getattr(message, attribute, None):
+            return label
+    return "ℹ️ Служебное сообщение"
+
+async def deliver_private_message(owner_id: int, account_phone: str, message):
+    chat = message.chat
+    sender = message.from_user
+    sender_name = (
+        " ".join(filter(None, [getattr(sender, 'first_name', None), getattr(sender, 'last_name', None)]))
+        or getattr(chat, 'first_name', None)
+        or getattr(chat, 'title', None)
+        or "Неизвестный отправитель"
+    )
+    username = getattr(sender, 'username', None) or getattr(chat, 'username', None)
+    sender_line = html.escape(sender_name)
+    if username:
+        sender_line += f" (@{html.escape(username)})"
+
+    body = html.escape(describe_private_message(message))
+    if len(body) > 3000:
+        body = body[:3000] + "…"
+
+    await bot.send_message(
+        owner_id,
+        "📩 <b>Новое сообщение из личного чата</b>\n\n"
+        f"📱 Аккаунт: <code>{html.escape(account_phone or '—')}</code>\n"
+        f"👤 От: <b>{sender_line}</b>\n"
+        f"🆔 Чат: <code>{chat.id}</code>\n\n"
+        f"{body}",
+        disable_web_page_preview=True
+    )
+
+async def start_private_message_monitor(account_id: int):
+    if account_id in private_message_clients:
+        return True
+
+    db = SessionLocal()
+    try:
+        account = db.query(Account).filter_by(id=account_id).first()
+        if not account or not account.session_string:
+            return False
+        owner_id = account.user_id
+        account_phone = account.phone_number or '—'
+        session_string = account.session_string
+    finally:
+        db.close()
+
+    client = Client(
+        f"pm_{account_id}",
+        api_id=API_ID,
+        api_hash=API_HASH,
+        session_string=session_string,
+        in_memory=True
+    )
+
+    async def on_message(_, message):
+        private_types = {ChatType.PRIVATE}
+        bot_type = getattr(ChatType, 'BOT', None)
+        if bot_type is not None:
+            private_types.add(bot_type)
+
+        if not message.chat or message.chat.type not in private_types or message.outgoing:
+            return
+        try:
+            await deliver_private_message(owner_id, account_phone, message)
+        except Exception as error:
+            logger.error(f"Private message delivery error for account {account_id}: {error}")
+
+    client.add_handler(MessageHandler(on_message))
+    try:
+        await client.start()
+        private_message_clients[account_id] = client
+        logger.info(f"Private message monitor started for account {account_id}")
+        return True
+    except Exception as error:
+        logger.error(f"Private message monitor start error for account {account_id}: {error}")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        return False
+
+async def stop_private_message_monitor(account_id: int):
+    client = private_message_clients.pop(account_id, None)
+    if not client:
+        return
+    try:
+        await client.stop()
+    except Exception as error:
+        logger.error(f"Private message monitor stop error for account {account_id}: {error}")
 
 # Функция получения групп
 async def get_user_groups(client: Client):
@@ -535,6 +680,7 @@ async def cb_accounts(callback_query: types.CallbackQuery):
         InlineKeyboardButton("➕ Добавить", callback_data="acc_add"),
         InlineKeyboardButton("📋 Список", callback_data="acc_list")
     )
+    keyboard.add(InlineKeyboardButton("📩 Личные сообщения", callback_data="pm_menu"))
     keyboard.add(InlineKeyboardButton("🔙 Назад", callback_data="back"))
     
     await bot.edit_message_text(
@@ -593,6 +739,91 @@ async def cb_acc_list(callback_query: types.CallbackQuery):
         callback_query.from_user.id,
         callback_query.message.message_id,
         reply_markup=keyboard
+    )
+
+@dp.callback_query_handler(lambda c: c.data == "pm_menu")
+async def cb_private_messages_menu(callback_query: types.CallbackQuery):
+    await bot.answer_callback_query(callback_query.id)
+    db = SessionLocal()
+    try:
+        accounts = db.query(Account).filter_by(user_id=callback_query.from_user.id).all()
+    finally:
+        db.close()
+
+    if not accounts:
+        await bot.edit_message_text(
+            "❌ Сначала добавьте Telegram-аккаунт.",
+            callback_query.from_user.id,
+            callback_query.message.message_id,
+            reply_markup=get_back_keyboard()
+        )
+        return
+
+    await bot.edit_message_text(
+        "📩 <b>Личные сообщения</b>\n\n"
+        "Нажмите на аккаунт, чтобы включить или выключить получение сообщений.\n\n"
+        "✅ Приходят только личные чаты, включая Telegram, поддержку и ботов.\n"
+        "🚫 Группы и каналы не приходят.",
+        callback_query.from_user.id,
+        callback_query.message.message_id,
+        reply_markup=get_private_messages_keyboard(accounts)
+    )
+
+@dp.callback_query_handler(lambda c: c.data.startswith("pm_toggle_"))
+async def cb_toggle_private_messages(callback_query: types.CallbackQuery):
+    try:
+        account_id = int(callback_query.data.rsplit("_", 1)[1])
+    except (ValueError, IndexError):
+        await bot.answer_callback_query(callback_query.id, "Некорректный аккаунт", show_alert=True)
+        return
+
+    db = SessionLocal()
+    try:
+        account = db.query(Account).filter_by(
+            id=account_id,
+            user_id=callback_query.from_user.id
+        ).first()
+        if not account:
+            await bot.answer_callback_query(callback_query.id, "Аккаунт не найден", show_alert=True)
+            return
+        enabling = not account.private_messages_enabled
+        account.private_messages_enabled = enabling
+        db.commit()
+    finally:
+        db.close()
+
+    if enabling:
+        started = await start_private_message_monitor(account_id)
+        if not started:
+            db = SessionLocal()
+            try:
+                db.query(Account).filter_by(id=account_id).update({
+                    'private_messages_enabled': False
+                })
+                db.commit()
+            finally:
+                db.close()
+            await bot.answer_callback_query(
+                callback_query.id,
+                "Не удалось подключить аккаунт. Добавьте его заново.",
+                show_alert=True
+            )
+        else:
+            await bot.answer_callback_query(callback_query.id, "Личные сообщения включены")
+    else:
+        await stop_private_message_monitor(account_id)
+        await bot.answer_callback_query(callback_query.id, "Личные сообщения выключены")
+
+    db = SessionLocal()
+    try:
+        accounts = db.query(Account).filter_by(user_id=callback_query.from_user.id).all()
+    finally:
+        db.close()
+
+    await bot.edit_message_reply_markup(
+        callback_query.from_user.id,
+        callback_query.message.message_id,
+        reply_markup=get_private_messages_keyboard(accounts)
     )
 
 @dp.callback_query_handler(lambda c: c.data == "menu_broadcast")
@@ -955,10 +1186,36 @@ async def process_final(message: types.Message, state: FSMContext):
 # Startup
 async def on_startup(dp):
     logger.info("✅ Bot started!")
+    db = SessionLocal()
+    try:
+        enabled_account_ids = [
+            account.id for account in db.query(Account).filter_by(
+                private_messages_enabled=True
+            ).all()
+        ]
+    finally:
+        db.close()
+
+    if enabled_account_ids:
+        results = await asyncio.gather(*[
+            start_private_message_monitor(account_id)
+            for account_id in enabled_account_ids
+        ])
+        logger.info(
+            f"Restored {sum(bool(result) for result in results)} "
+            f"of {len(enabled_account_ids)} private message monitors"
+        )
     try:
         await bot.send_message(ADMIN_ID, "✅ Бот запущен!")
     except:
         pass
+
+async def on_shutdown(dp):
+    if private_message_clients:
+        await asyncio.gather(*[
+            stop_private_message_monitor(account_id)
+            for account_id in list(private_message_clients)
+        ], return_exceptions=True)
 
 @dp.errors_handler()
 async def errors_handler(update, error):
@@ -968,4 +1225,9 @@ async def errors_handler(update, error):
 if __name__ == '__main__':
     logger.info("🚀 Starting bot...")
     from aiogram import executor
-    executor.start_polling(dp, on_startup=on_startup, skip_updates=True)
+    executor.start_polling(
+        dp,
+        on_startup=on_startup,
+        on_shutdown=on_shutdown,
+        skip_updates=True
+    )
